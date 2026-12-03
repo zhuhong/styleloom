@@ -72,8 +72,10 @@ SSE 事件：`message`、`message_start` / `message_delta` / `message_end`（助
 - 每个镜头一次视觉模型请求（多图按时间顺序），要求严格 JSON。
 - 字段：景别、角度、运镜、灯光、调色、构图、镜头感、主体、服装、场景、动作、表情、对白、声音、描述、`h3ShotBlock`、风格标签。
 - 只有单帧时强制 `movement = unable to determine`，避免模型编造运镜。
-- 每镜成功即写回 manifest；重跑时跳过已有标注（`force` 可重标）。
-- 失败重试一次；仍失败则抛错，已完成的镜头保留。
+- 使用 `learning.annotationConcurrency`（默认 3，范围 1–8）做有限并发；每镜仍各自重试一次。
+- 多 worker 共享标注清单，但通过单一串行写链落盘；原子写临时文件名带随机 UUID，避免并发写互相覆盖。
+- 单镜最终失败只记入失败列表，不阻断其它镜头；若全部镜头都未标注才使学习失败。
+- 同源失败/部分成功后的重试复用原 `slice.json` 与已有测量，只补未标注镜头，不重建切片目录；换片或 `force=true` 才重新切片。待补镜头 id 同时记录在 `learning.annotationFailures`。
 
 ### 3. 归纳 `learn/distill.ts`
 
@@ -114,8 +116,8 @@ SSE 事件：`message`、`message_start` / `message_delta` / `message_end`（助
   └─ merge_skills → 源技能 deprecated + mergedInto
 ```
 
-置信度 = 基础 0.32 + 独立项目证据加成（最多 0.25）+ 反馈加成（最多 0.4）+ 使用加成（最多 0.08）。
-升降级看的是 `projectId` 去重后的证据项目数，不是证据条数；`markSkillUsed` 只记使用次数，不伪造证据。
+置信度 = 基础 0.32 + 独立项目证据加成（最多 0.25）+ 反馈加成（最多 0.4）。
+升降级看的是 `projectId` 去重后的证据项目数，不是证据条数；`markSkillUsed` 只记使用次数、微调检索排序，不进入置信度，也不伪造证据。同一 `projectId + shotId` 对同一技能的反馈覆盖旧评价，不能反复点击刷分。
 LLM 自评不直接进入置信度，必须靠独立证据或真实反馈。
 
 Agent 在规划前 `search_skills`、命中后 `read_skill`；`plan_shots` 记录 `skillIds`，`build_shot_prompt` / `generate_shot` 按 `skillIds` 自动注入 `promptFragment` 与 `avoidWhen`。生成定妆照/场景照时 `generate_still` 同样按 `skillIds`（或自动检索）注入出图技能。生成后可由右侧面板或 `record_skill_outcome` 回写反馈；出图技能的 `shotId` 约定写成 `still:<target>:<id>`。
@@ -173,9 +175,19 @@ Agent 在规划前 `search_skills`、命中后 `read_skill`；`plan_shots` 记�
 - `severity=major` 时 Agent 应建议改提示词 → `build_shot_prompt` → 用户确认后再生成；禁止因校验自动重跑计费出片。
 - 前端 Plan 卡有「对照校验」按钮；HTTP：`POST /api/projects/:id/shots/:shotId/verify`。
 
-### 渲染是后台任务
+### 学习与渲染都是后台任务
 
-`generate_shot` 不再把 HTTP 请求绑在渲染上：它把任务交给 `generate/jobs.ts` 的内存注册表，立刻返回 `jobId`。
+`study_reference_video` 把任务交给 `learn/jobs.ts`，`generate_shot` 交给 `generate/jobs.ts`，都立刻返回 `jobId`，不再把长任务绑在聊天 HTTP/SSE 上。两类任务共享 `/api/projects/:id/jobs` 与 `/jobs/stream`，右侧「任务」面板按 `kind=study/render` 区分。
+
+- 学习任务持有独立 `AbortController`，刷新或关闭页面不会中断切片/标注。
+- 学习结束后复用渲染的 Agent 唤醒队列：先插入「后台学习」通知，再在项目空闲时核对风格圣经并汇报。
+- 同一项目同时只跑一个学习；同源重复提交复用 running job，换源则明确拒绝。
+- 普通聊天写盘遇到盘上更新或仍在运行的学习时，保留盘上的 `learning + styleBible + libraryPackId`；学习层通过 `writeLearning` 显式写自己的进度，避免旧快照把完成状态覆盖回去。
+- `reconcileStaleStudyJobs()` 在服务重启时把遗留的 slicing/annotating/distilling 标为 failed 并回填面板；进程内模型请求不能跨重启恢复，但已完成的切片和逐镜标注仍保留，同源重试会续跑。
+
+#### 渲染任务
+
+`generate_shot` 的任务同样持有独立 `AbortController`，由右侧任务面板显示进度。
 
 ```
 浏览器 POST /chat
@@ -193,7 +205,7 @@ Agent 在规划前 `search_skills`、命中后 `read_skill`；`plan_shots` 记�
 为什么这么做：
 
 - **不再随浏览器断开而中止**。以前 `AbortSignal` 来自 SSE 流，用户刷新页面就等于取消渲染；现在后台任务持有自己的 `AbortController`，与 HTTP 生命周期无关。
-- **进度不占对话气泡**。右侧「渲染」Tab 订阅 `/jobs/stream`，气泡里的 `generate_shot` 卡片只留一行「进度见右侧面板」。
+- **进度不占对话气泡**。右侧「任务」Tab 订阅 `/jobs/stream`，气泡里的后台工具卡片只留一行「进度见右侧面板」。
 - **完成后会叫醒 Agent**。`running → done/failed/pending` 时先往对话插入「后台渲染」通知，再在项目空闲时自动跑一轮短对话（`[系统通知]` 用户消息对前端历史隐藏），避免用户一直干等或手动催问。
 - **对话写盘必须合并渲染字段**。Agent 循环用 `saveProjectMergingRender`，保留盘上已有的 `videoId` / generating / pending / done，避免旧快照把已计费任务抹掉后误报「无平台任务」。
 - **并发写盘安全**。`store/projects.ts` 增加按项目串行化的写锁；后台任务用 `mutateProject`（读最新 → 改 → 写），且只合并该镜头的渲染字段，不会用旧快照覆盖对话轮次刚写的内容。
@@ -253,20 +265,21 @@ Agent 不能直接把字节塞进消息，只能让前端渲染项目内文件�
 
 ### 计费操作的确认卡片
 
-`generate_shot` 的「先确认再计费」不再依赖用户打字说"确认"，而是渲染成对话里的一张卡片。
+远程 `generate_shot` / `generate_still` / `edit_image` 共用一张确认卡片，不依赖用户打字说“确认”。`generate_still` / `edit_image` 的本地 GPU 与参考帧回退免费，不额外拦截；`generate_shot` 为避免误提交，本地与远程都保留确认门槛。
 
 ```
-Agent 调 generate_shot({shotId, durationSeconds, confirmed:false})
-  → tools.ts 返回 { ok:true, requiresConfirmation:true, shotId, title, durationSeconds }
-  → loop.ts:confirmationRequest() 追加一条 { type:"confirmation", action:"submit_shot" } 事件
-  → App.tsx 渲染「提交生成 / 取消」卡片
-  → 点「提交」→ 前端发一条以 [确认卡片] 开头的用户消息
-  → Agent 按消息里的参数调 generate_shot(confirmed:true) → startRenderJob()
+Agent 调对应工具（confirmed:false）
+  → tools.ts 返回 { ok:true, requiresConfirmation:true, title, confirmationArgs }
+  → loop.ts:confirmationRequest() 追加 { type:"confirmation", action:<工具名>, args } 事件
+  → 前端渲染「提交生成 / 取消」卡片
+  → 点「提交」→ 前端发一条以 [确认卡片] 开头、含 action 与 arguments 的用户消息
+  → Agent 按原参数调用对应工具并补 confirmed:true
 ```
 
-- **`confirmed=false` 不是错误**：返回 `ok:true` + `requiresConfirmation`，不产生任何费用，也不会占用镜头任务。
-- **提交消息对前端隐藏**：`server.ts:historyMessages` 与 `App.tsx:sendMessage` 都按 `[确认卡片]` 前缀过滤，和 `[系统通知]` 同一口径；刷新后卡片不重建（用户只需重新要求提交）。
-- **双击保护**：`confirmSubmitRef` 占位，只允许一个提交在飞。这是全项目唯一触发 `confirmed=true` 的入口。
+- **`confirmed=false` 不是错误**：返回 `ok:true` + `requiresConfirmation`，远程出图/改图在返回前只解析后端，不发图片请求，视频也不会占用任务。
+- **重复计费提示**：`generate_shot(force=true)` 会保留在确认参数中，卡片明确警告会丢弃旧任务并二次计费。
+- **提交消息对前端隐藏**：`server.ts:historyMessages` 与 `useAgentChat.ts:sendMessage` 都按 `[确认卡片]` 前缀过滤，和 `[系统通知]` 同一口径；刷新后卡片不重建（用户只需重新要求提交）。
+- **双击保护**：`confirmSubmitRef` 占位，只允许一个确认提交在飞。
 - **点「取消」不唤醒模型**：只本地置灰卡片并提示未产生费用，避免无意义的 LLM 轮次。
 
 ## 数据模型
@@ -274,7 +287,7 @@ Agent 调 generate_shot({shotId, durationSeconds, confirmed:false})
 `Project`（`project.json`）是唯一状态源：
 
 - `brief`：需求
-- `learning`：学习状态、错误/警告、镜头数与源尺寸
+- `learning`：学习状态、错误/警告、镜头数、源尺寸与 `annotationFailures` 待补标镜头 id
 - `styleBible`：风格圣经（可内联，体积可控）
 - `plan[]`：分镜、提示词、状态、成片路径、`videoId`
 - `assets[]`：所有产物的相对路径索引
@@ -305,11 +318,11 @@ Agent 调 generate_shot({shotId, durationSeconds, confirmed:false})
 | `plan_shots` | 写入分镜，可带 referenceImages/referenceVideos | 无 |
 | `set_shot_references` | 把项目内图片/视频绑定到分镜（Ref2VA/I2VA/FL2VA） | 无 |
 | `build_shot_prompt` | 生成并校验 H3 提示词 | 文本模型 |
-| `generate_still` | 定妆照/场景照（本地 GPU / 远程接口 / 回退参考帧） | 本地免费；远程按张计费 |
+| `generate_still` | 定妆照/场景照（本地 GPU / 远程接口 / 回退参考帧；远程需先确认卡片） | 本地与参考帧免费；远程按张计费 |
 | `generate_shot` | H3 生成单镜（`confirmed=false` 只弹确认卡片，`true` 才提交；已有未完成任务时会拒绝，除非 `force=true`） | icompify 按次计费；本地网关免费 |
 | `resume_shot` | 接回已提交但本地放弃等待的任务（`probeOnly` 只查状态） | 无（任务已计费） |
 | `stitch_shots` | 统一转码后拼接分镜（硬切/叠化），输出成片 | 无（本地 ffmpeg） |
-| `edit_image` | 拿项目内一张图当原图局部改图，另存为新素材（需 `confirmed=true`） | 按张计费（本地 GPU 免费） |
+| `edit_image` | 局部改图并另存（远程需先确认卡片，本地直接执行） | 远程按张计费（本地 GPU 免费） |
 | `list_assets` | 查看状态；返回可直接内联的 `media[].markdown` / `assets[].url` | 无 |
 | `list_style_packs` | 查看风格包 | 无 |
 | `apply_style_pack` | 套用风格包并复制引用素材 | 无 |
@@ -333,7 +346,7 @@ Agent 调 generate_shot({shotId, durationSeconds, confirmed:false})
 ## 上限与后续
 
 - 切片检测是启发式，不识别渐变转场；长片按等分退化。
-- 标注串行，无并发限流；生产环境建议按供应商 QPS 加队列。
+- 标注默认 3 路有限并发（`learning.annotationConcurrency` 上限 8）；仍需按供应商 QPS 调整。进程内任务不能跨服务重启自动续上，但同源重试会复用已落盘结果。
 - 已支持硬切/叠化拼接；字幕、复杂转场、混音与多轨编辑未做。
 - `generate_shot` 已做 T2VA / Ref2VA 真实计费验证；首次使用仍建议 4 秒单镜。
 - 风格包不做版本合并，套用是整体替换。

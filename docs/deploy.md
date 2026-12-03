@@ -81,6 +81,7 @@ chmod 600 data/settings.json
 | `learning.minShotSeconds` | `0.6` | 最短镜头，短于此的切点丢弃 |
 | `learning.maxShots` | `40` | 上限；超过则退化为等分切片 |
 | `learning.sampleCount` | `3` | 每镜送视觉模型的采样帧数（1–3） |
+| `learning.annotationConcurrency` | `3` | 逐镜视觉标注并发（1–8），按供应商 QPS 调整 |
 | `learning.keepClips` | `true` | 是否保留每镜 `clip.mp4`（关掉省磁盘，但 Ref2VA 参考片段不可用） |
 
 `bun start` 输出会告诉你实际生效的路径，可用于确认部署是否正确：

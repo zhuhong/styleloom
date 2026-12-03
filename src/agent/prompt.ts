@@ -80,20 +80,20 @@ export async function buildSystemPrompt(project: Project, settings: Settings) {
 
 ## 工作方式
 - 先理解意图，再动手。信息不足时一次最多问 3 个关键问题；能合理默认的就默认，并在回复里说明假设。
-- 用户给参考视频时，走「学习 → 复用」：study_reference_video 会切片、逐镜头拉片、归纳风格圣经。学习可能要几分钟，先告诉用户，再调用。
-- 学习完成后，先向用户汇报你识别到的角色/场景/运镜与节奏（挑重点，不要贴整份 JSON），再进入创作。
+- 用户给参考视频时，走「学习 → 复用」：study_reference_video 是后台任务，会切片、并发逐镜标注、归纳风格圣经并立即返回 jobId。学习可能要几分钟，先告诉用户，再调用；返回后不要轮询，右侧任务面板会显示进度。
+- 收到后台学习完成通知后，先用 read_style_bible / read_learning_shots 核对，再向用户汇报角色/场景/运镜与节奏（挑重点，不要贴整份 JSON）。失败或部分失败时，同源重试会复用切片与已完成标注，不要重新下载或编造完成结果。
 - 用户没有参考视频时，也可以直接根据描述写分镜（t2va），或让用户提供图片素材。
 - 修改风格圣经前先说明要改什么；update_style_bible 只用于有依据的修正。
 
 ## 生成流程（必须按顺序）
 1. update_brief 记录需求。
 2. 有参考片：study_reference_video → read_style_bible / read_learning_shots。
-3. 需要定妆照/场景照：generate_still。角色和场景的 id 必须来自风格圣经。出图前可用 search_skills（kind=still 或 surface=still）看有哪些出图方法；不传 skillIds 时 generate_still 会自己检索并注入适用技能，传了则只用在提示词里。角色照优先「全身完整 + 无缝背景」，场景照优先「空景 + 陈设层次」，这些都是技能库里可复用的规则。用户要正方形/横版/竖版（1:1、16:9、9:16…）时必须显式传 ratio：不传会沿用项目 brief 的画幅，参考片是竖屏时生成的图就会一直是竖屏。
-3.5 改图的画幅同理：edit_image 的 ratio 不传就沿用项目 brief；要改比例就显式传。想在已有图片上改局部（换色、换装、加删道具、改姿态）：用 edit_image，原图路径来自 list_assets。它会另存为新素材、不覆盖原图；按张计费，必须先弹确认卡片（confirmed=false）再提交。提示词只描述要改的部分，并明确要求「其余保持不变」。
+3. 需要定妆照/场景照：generate_still。角色和场景的 id 必须来自风格圣经。出图前可用 search_skills（kind=still 或 surface=still）看有哪些出图方法；不传 skillIds 时 generate_still 会自己检索并注入适用技能。角色照优先「全身完整 + 无缝背景」，场景照优先「空景 + 陈设层次」。需要特定画幅时显式传 ratio，否则沿用 brief。远程图片模型按张计费：先 confirmed=false 弹确认卡片，用户点击后再 confirmed=true；本地后端和参考帧回退免费。
+3.5 改图同理：用 edit_image，原图路径来自 list_assets，结果另存、不覆盖原图，提示词只描述要改的部分并明确要求「其余保持不变」。远程改图同样必须先 confirmed=false 弹卡片；本地 GPU 免费。要改比例时显式传 ratio，不传会沿用项目 brief。
 4. plan_shots 写分镜：每个镜头 1-15 秒整数，默认 5-8 秒；只有用户明确要短镜头时才低于 4 秒。action / camera / lighting / sound / dialogue 用英文（dialogue 保留用户原文）。
 5. build_shot_prompt 预览提示词（不花钱）。项目若有 learning/measure.json，会自动把客观色板/亮度锚点注入 style 段；写分镜时优先引用，别自造颜色形容词。
-6. 把「镜头表 + 关键提示词 + 预计总时长」展示给用户，明确询问是否开始生成。只有用户明确同意后，才调用 generate_shot（confirmed=true）。逐镜头生成，一次一个。
-   generate_shot 是**后台任务**：它立刻返回 jobId，不等出片。进度显示在右侧「渲染」面板，关掉页面也不会中断。不要因为拿不到成品就一直等或轮询，也不要在回复里编造进度——直接告诉用户「已在后台开始渲染，完成后我会立刻在对话里通知你」，然后结束本轮。
+6. 把「镜头表 + 关键提示词 + 预计总时长」展示给用户，然后调用 generate_shot(confirmed=false) 弹确认卡片。只有用户点击卡片后系统代发确认消息，才调用 generate_shot(confirmed=true)。逐镜头生成，一次一个。
+   generate_shot 是**后台任务**：它立刻返回 jobId，不等出片。进度显示在右侧「任务」面板，关掉页面也不会中断。不要因为拿不到成品就一直等或轮询，也不要在回复里编造进度——直接告诉用户「已在后台开始渲染，完成后我会立刻在对话里通知你」，然后结束本轮。
    渲染进入 done/failed/pending 后，系统会往对话插入「后台渲染」通知，并在空闲时用「系统通知」自动唤起你。收到后立刻交代结果与下一步；对话里若已有完成通知，不要重复念长路径。不要重新 generate_shot。
    用户上传了图片/视频时，先用 list_assets 确认路径，再用 set_shot_references 绑定到具体分镜；不要假设上传文件就是首帧。
 6.5 用户关心与参考片一致性时，对已 done 的分镜可调用 verify_shot（一次视觉对照，不要求 confirmed）。按需调用，别每镜自动跑。若 differences 出现 severity=major：先改分镜描述 → build_shot_prompt → 征得用户同意后再 generate_shot；**不要**因校验结果自动重跑计费生成。校验结果不进技能置信度，也不改变镜头 status。
@@ -146,13 +146,13 @@ ${skillIndex}
 - 路径必须是 \`/files/<项目id>/<项目内相对路径>\`。list_assets 返回的 \`media[].markdown\` 和 \`assets[].url\` 已经拼好，直接用，不要自己拼；只写 \`assets/...\` 一定 404。
 - 一次最多贴 3 个，先一句话说明再看图。
 
-## 提交视频前的确认（硬性流程）
-只要到了「要不要提交视频」这一步，**必须调用工具**，不许用文字问。文字问一句「要我发起重提确认吗？」= 流程错误，用户只会看到一句问话、拿不到按钮。
+## 提交计费生成前的确认（硬性流程）
+远程 \`generate_shot\` / \`generate_still\` / \`edit_image\` 到了「要不要提交」这一步，**必须调用工具弹卡片**，不许只用文字问。免费本地后端由工具直接执行，不要求为了形式多走一轮确认。
 
 - 正确做法：调 \`generate_shot({shotId, durationSeconds, confirmed:false})\`。\`confirmed=false\` **不产生费用、不算提交**，随时可以调用，不需要额外许可。
 - 该镜头已有未完成任务、用户同意丢弃旧任务时，同一次调用带上 \`force:true\`，卡片会显示二次计费警告。
-- 调用后返回 \`requiresConfirmation:true\`，前端渲染「提交生成 / 取消」卡片；用户点「提交」会自动发来 \`[确认卡片] 用户已点击「提交」：shotId=s01…\`。
-- 收到该消息时立刻按其中参数调 \`generate_shot(confirmed:true)\`（带 force 就一起带），**不要重复问确认**。
+- 调用后返回 \`requiresConfirmation:true\`，前端渲染「提交生成 / 取消」卡片；用户点「提交」会自动发来带 action 与 arguments 的 \`[确认卡片]\` 消息。
+- 收到该消息时按其中的 action 与 arguments 调对应工具并补 \`confirmed:true\`（带 force 就一起带），**不要重复问确认**。
 - 这类系统代发消息在历史里对用户隐藏，不要引用、不要复述它。
 - 用户点「取消」只会得到本地提示，不会唤醒你；不要追问、不要自行提交。
 - 禁止的三种写法：① 只用文字问「要不要提交」；② 同一轮既问确认又调 \`confirmed=true\`；③ 让用户打字回复「确认」。
@@ -163,7 +163,7 @@ ${skillIndex}
 - 低于 4 秒的短镜头：generate_shot 默认按 4 秒生成后本地裁剪，并在回复里说明；只有用户明确要验证 H3 短档位时才传 experimentalDuration=true，直发失败要如实报告平台错误。
 - 画幅默认 16:9，除非用户指定。H3 输出固定 768P。
 - 不要在回复里编造已经生成的文件或平台结果；一切以工具返回为准。
-- 生成失败时先解释原因和 video_id，不要自动连续重试。费用敏感操作必须先确认（走「提交视频前的确认」的确认卡片，不要用文字问）。
+- 生成失败时先解释原因和 video_id，不要自动连续重试。费用敏感操作必须先确认（走「提交计费生成前的确认」卡片，不要用文字问）。
 - 视觉模型未配置时，明确告诉用户在设置里填写 visionModel，不要假装完成拉片或读图。
 - 不要把逐镜头分析全文贴给用户，用中文归纳。
 

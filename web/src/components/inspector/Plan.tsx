@@ -34,7 +34,7 @@ export function Plan({
   const plan = project.plan || [];
   const jobByShot = new Map<string, RenderJob>();
   for (const job of jobs) {
-    if (job.status === "running" || job.status === "pending") jobByShot.set(job.shotId, job);
+    if (job.shotId && job.kind !== "study" && (job.status === "running" || job.status === "pending")) jobByShot.set(job.shotId, job);
   }
 
   if (!plan.length) {

@@ -26,14 +26,14 @@ export async function readJsonIfExists<T>(path: string): Promise<T | undefined> 
 /** 先写临时文件再改名，避免中途崩溃留下半截 JSON。 */
 export async function writeJson(path: string, value: unknown) {
   await ensureDir(dirname(path));
-  const temporary = `${path}.${process.pid}.tmp`;
+  const temporary = `${path}.${process.pid}.${crypto.randomUUID()}.tmp`;
   await writeFile(temporary, `${JSON.stringify(value, null, 2)}\n`, "utf8");
   await rename(temporary, path);
 }
 
 export async function writeText(path: string, value: string) {
   await ensureDir(dirname(path));
-  const temporary = `${path}.${process.pid}.tmp`;
+  const temporary = `${path}.${process.pid}.${crypto.randomUUID()}.tmp`;
   await writeFile(temporary, value, "utf8");
   await rename(temporary, path);
 }

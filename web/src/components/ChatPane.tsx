@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "preact/hooks";
-import type { ChatAttachment, ChatItem, MediaRequest, PendingUpload } from "../lib/types";
+import type { ChatAttachment, ChatItem, ConfirmationChatItem, MediaRequest, PendingUpload } from "../lib/types";
 import {
   fileUrl,
   formatDuration,
@@ -27,8 +27,8 @@ type ChatPaneProps = {
   onFilesDropped: (files: FileList | File[]) => void;
   /** 统一的拖拽入口：文件、从其它应用拖来的图片链接、data: 图片都走这里。 */
   onDropTransfer: (dataTransfer: DataTransfer) => void;
-  onConfirmSubmit: (item: { id: string; shotId: string; title: string; durationSeconds?: number; force?: boolean }) => void;
-  onConfirmDecline: (item: { id: string; shotId: string }) => void;
+  onConfirmSubmit: (item: ConfirmationChatItem) => void;
+  onConfirmDecline: (item: ConfirmationChatItem) => void;
 };
 
 function BubbleAttachment({
@@ -254,17 +254,20 @@ export function ChatPane({
         {visibleItems.map((item) => {
           if (item.kind === "confirm") {
             const settled = item.status !== "pending";
+            const duration = typeof item.args.durationSeconds === "number" && item.args.durationSeconds > 0
+              ? `${item.args.durationSeconds}s`
+              : t("chat.confirmDurationUnknown");
             return (
               <div key={item.id} class="confirmCard" data-status={item.status}>
                 <div class="confirmHead">
-                  {t("chat.confirmTitle")}
-                  <span class="confirmShot">{item.shotId}</span>
+                  {t(`chat.confirmTitle.${item.action}`)}
+                  <span class="confirmShot">{item.action}</span>
                 </div>
                 <div class="confirmBody">{item.title}</div>
                 <div class="confirmMeta">
-                  {t("chat.confirmCost", { duration: item.durationSeconds ? `${item.durationSeconds}s` : t("chat.confirmDurationUnknown") })}
+                  {t(`chat.confirmCost.${item.action}`, { duration })}
                 </div>
-                {item.force ? <div class="confirmWarn">{t("chat.confirmForce")}</div> : null}
+                {item.force ? <div class="confirmWarn">{t("chat.confirmWarn")}</div> : null}
                 {settled ? (
                   <div class="confirmSettled">
                     {item.status === "submitted" ? t("chat.confirmSubmitted") : t("chat.confirmDeclinedShort")}

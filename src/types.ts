@@ -26,6 +26,8 @@ export type LearningState = {
   error?: string;
   warning?: string;
   skills?: { created: number; merged: number };
+  /** 部分成功时仍未标注的镜头；同源重试只补这些镜头。 */
+  annotationFailures?: string[];
   updatedAt?: string;
 };
 
@@ -312,7 +314,16 @@ export type AgentEvent =
   | { type: "message_start"; id: string; role: "assistant" }
   | { type: "message_delta"; id: string; delta: string }
   | { type: "message_end"; id: string }
-  | { type: "confirmation"; id: string; action: "submit_shot"; shotId: string; title: string; durationSeconds?: number; force?: boolean }
+  | {
+    type: "confirmation";
+    id: string;
+    action: "generate_shot" | "generate_still" | "edit_image";
+    /** 用户确认后要原样带回的工具参数；confirmed 由前端确认消息补充。 */
+    args: Record<string, unknown>;
+    title: string;
+    summary: string;
+    force?: boolean;
+  }
   | { type: "tool_start"; id: string; name: string; args: unknown }
   | { type: "tool_end"; id: string; name: string; ok: boolean; preview: string; elapsedMs: number }
   | { type: "progress"; scope: string; percent: number; label: string }

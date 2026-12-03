@@ -115,16 +115,24 @@ export async function saveProject(project: Project) {
  * 绝不能整份覆盖——后台 generate_shot 可能已写入 videoId / generating / done，
  * 用对话开始时的旧快照 saveProject 会把已计费任务抹掉，Agent 就会误报「无平台任务」并二次提交。
  */
-export async function saveProjectMergingRender(project: Project) {
+export async function saveProjectMergingRender(project: Project, options: { writeLearning?: boolean } = {}) {
   return withProjectLock(project.id, async () => {
     const latest = await getProject(project.id);
     const diskById = new Map(latest.plan.map(shot => [shot.id, shot]));
     latest.title = project.title;
     latest.stage = project.stage;
     latest.brief = project.brief;
-    latest.learning = project.learning;
-    latest.styleBible = project.styleBible;
-    latest.libraryPackId = project.libraryPackId;
+    const memoryLearningAt = Date.parse(project.learning.updatedAt ?? "") || 0;
+    const diskLearningAt = Date.parse(latest.learning.updatedAt ?? "") || 0;
+    const diskLearningActive = ["slicing", "annotating", "distilling"].includes(latest.learning.status);
+    // 普通聊天轮可能持有学习开始前的旧快照；后台学习写入则显式声明 writeLearning。
+    // 学习状态与 bible/pack 必须同进同退，否则会出现 done 配旧 bible 的撕裂状态。
+    const preserveDiskLearning = !options.writeLearning && (diskLearningActive || diskLearningAt > memoryLearningAt);
+    if (!preserveDiskLearning) {
+      latest.learning = project.learning;
+      latest.styleBible = project.styleBible;
+      latest.libraryPackId = project.libraryPackId;
+    }
     latest.plan = project.plan.map(memory => {
       const disk = diskById.get(memory.id);
       if (!disk) return memory;

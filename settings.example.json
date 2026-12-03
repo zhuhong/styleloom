@@ -66,6 +66,7 @@
     "minShotSeconds": 0.6,
     "maxShots": 40,
     "sampleCount": 3,
+    "annotationConcurrency": 3,
     "keepClips": true
   }
 }

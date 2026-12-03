@@ -78,6 +78,7 @@ export type LearningState = {
   sourceDuration?: number;
   sourceWidth?: number;
   sourceHeight?: number;
+  annotationFailures?: string[];
 };
 
 export type Brief = {
@@ -183,11 +184,15 @@ export type ReferenceShot = {
 
 export type RenderJob = {
   id: string;
-  shotId: string;
+  kind?: "render" | "study";
+  shotId?: string;
   status: string;
   percent?: number;
   label?: string;
   startedAt?: string;
+  sourceName?: string;
+  shotCount?: number;
+  warning?: string;
   videoId?: string;
   video?: string;
   error?: string;
@@ -220,6 +225,19 @@ export type ToolCardState = {
   preview?: string;
 };
 
+export type ConfirmationAction = "generate_shot" | "generate_still" | "edit_image";
+
+export type ConfirmationChatItem = {
+  kind: "confirm";
+  id: string;
+  action: ConfirmationAction;
+  args: Record<string, unknown>;
+  title: string;
+  /** 仅视频重提使用；提示会新建任务并二次计费。 */
+  force?: boolean;
+  status: "pending" | "submitted" | "declined";
+};
+
 export type ChatItem =
   | {
       kind: "bubble";
@@ -236,16 +254,7 @@ export type ChatItem =
       id: string;
       card: ToolCardState;
     }
-  | {
-      kind: "confirm";
-      id: string;
-      shotId: string;
-      title: string;
-      durationSeconds?: number;
-      /** 该镜头已有未完成任务，提交会二次计费；卡片要显式提示。 */
-      force?: boolean;
-      status: "pending" | "submitted" | "declined";
-    };
+  | ConfirmationChatItem;
 
 export type MediaRequest = {
   src: string;

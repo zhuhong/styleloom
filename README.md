@@ -79,10 +79,10 @@ Everything else — data layout, persistent service, LAN access, reverse proxy, 
 ## Using it
 
 1. **Give it material** — a local video path, a Xiaohongshu note link, or just an idea.
-2. **It studies** — slice → objective measure → per-shot annotation → style bible → skill extraction, with progress streamed to the page. Review the result and ask for corrections.
+2. **It studies** — slice → objective measure → bounded parallel annotation → style bible → skill extraction. It returns a job immediately; progress streams into the **Jobs** tab and survives page reloads. Same-source retries resume completed work.
 3. **Stills** — `generate_still` for character / location references.
 4. **Plan and preview** — `plan_shots`, then `build_shot_prompt`. Both free; `measure.json` injects palette/luma anchors when present.
-5. **Render** — `generate_shot(confirmed=true)` only after you have seen and approved the plan. Rendering runs as a background job: the chat returns immediately and progress streams into the **Render** tab on the right, so closing the page no longer cancels the render.
+5. **Render** — approve the confirmation card before `generate_shot(confirmed=true)`. Rendering runs as a background job: chat returns immediately and progress streams into the **Jobs** tab, so closing the page no longer cancels the render.
 6. **Verify (optional)** — `verify_shot` compares reference vs generated frames; on major diffs, revise the prompt and re-generate only after confirmation. Verification never feeds skill confidence.
 7. **Give feedback** — say "that shot is good / meh / bad"; skill confidence updates and compounds across projects.
 
@@ -92,7 +92,7 @@ Everything else — data layout, persistent service, LAN access, reverse proxy, 
 | --- | --- | --- |
 | Slicing | `learn/slice.ts` | Scene-cut detection, keyframes, samples, reference clips, audio |
 | Measure | `learn/measure.ts` | Palette / luma / cuts / silence / loudness → `measure.json` (no LLM cost) |
-| Annotation | `learn/annotate.ts` | One vision request per shot, strict JSON, resumable |
+| Annotation | `learn/annotate.ts` | One vision request per shot, strict JSON, bounded concurrency and per-shot resume |
 | Distillation | `learn/distill.ts` | Compress annotations into the style bible + reusable pack |
 | Skills | `learn/skills.ts`, `learn/stillSkills.ts` | 3–8 candidate skills per study (plus still-image skills derived from the bible), merged by similarity, scored by evidence |
 | Prompting | `generate/prompt.ts` | Picks T2VA / I2VA / FL2VA / L2VA / Ref2VA, then builds and validates the official H3 structure |
@@ -121,6 +121,7 @@ docs/              deploy, local GPU, skills, xhs, H3 prompting, examples
 - `build_shot_prompt`, `plan_shots`, skill operations: **free**.
 - `verify_shot`: one vision compare, no `confirmed` gate; results do not enter skill confidence.
 - `generate_shot`: **billed**, and refuses to run without `confirmed=true`. The agent must show the plan and prompt and get explicit consent first.
+- Remote `generate_still` / `edit_image`: billed per image and use the same confirmation card. Local GPU execution and still-image fallback to a reference frame stay free.
 - A shot whose render is already submitted but abandoned locally becomes `pending`, not `failed`. `generate_shot` then refuses to re-render it (that would bill twice) — use `resume_shot` to keep polling the existing task for free.
 - API keys live only in `data/settings.json` (git-ignored, masked in API responses). A `pre-commit` hook rejects staged secrets.
 - Reference footage is used for **style, camera work and art direction only**. Replicating a real person's identity is not the default.
@@ -142,7 +143,7 @@ Not yet verified: real I2VA / FL2VA renders (request shape mirrors the Toonflow 
 ## Limitations
 
 - Shot detection is heuristic: no gradual transitions; long films degrade to equal segments.
-- Annotation is serial — ~10–20 minutes for 40 shots — and skills are retrieved lexically, not by embedding.
+- Annotation uses bounded concurrency (3 by default, configurable up to 8); skills are retrieved lexically, not by embedding. Background jobs do not auto-resume after a server restart, but same-source study retries reuse saved work.
 - Assembly covers hard cuts and crossfades only; no subtitles, complex transitions, audio mixing or multi-track editing.
 - Local GPU stills reload the model per image; local H3 is a single-worker gateway that cannot share the card with stills.
 - Remote image APIs are text-to-image only; reference-image conditioning works on the local backend alone.
@@ -151,7 +152,6 @@ Not yet verified: real I2VA / FL2VA renders (request shape mirrors the Toonflow 
 
 ## Roadmap
 
-- Parallel shot annotation with a resumable retry queue
 - Vector skill retrieval plus feedback-driven rule rewriting
 - Multi-track timeline editing, subtitles and audio mixing
 - Reusing reference audio / dialogue-driven lip sync

@@ -44,21 +44,25 @@ export function Jobs({ project, jobs, onOpenMedia, onResumeShot }: JobsProps) {
       {jobs.map((job) => {
         const percent = Math.max(0, Math.min(100, Math.round(job.percent || 0)));
         const status = job.status;
-        const videoUrl = job.video ? fileUrl(project.id, job.video) : "";
-        const canResume = status === "pending" && job.videoId;
+        const isStudy = job.kind === "study";
+        const title = isStudy ? t("jobs.studyTitle", { source: job.sourceName || t("jobs.referenceFallback") }) : job.shotId || job.id;
+        const videoUrl = !isStudy && job.video ? fileUrl(project.id, job.video) : "";
+        const canResume = !isStudy && status === "pending" && job.videoId && job.shotId;
 
         return (
           <div key={job.id} class={`jobCard ${status}`}>
             <div class="jobHead">
-              <b>{job.shotId}</b>
-              <span class={`state ${status}`}>{jobStatusLabel(status)}</span>
+              <b>{title}</b>
+              <span class={`state ${status}`}>{isStudy && status === "running" ? t("jobs.status.studying") : jobStatusLabel(status)}</span>
               <span class="jobElapsed">{formatElapsed(job.startedAt)}</span>
             </div>
             <div class="progress">
               <i style={{ width: `${percent}%` }} />
             </div>
             <div class="jobLabel">{percent}% · {job.label || ""}</div>
+            {isStudy && job.shotCount ? <div class="jobMeta">{t("jobs.shotCount", { count: job.shotCount })}</div> : null}
             {job.videoId ? <div class="jobMeta">video_id {job.videoId}</div> : null}
+            {job.warning ? <p class="inlineWarning">{job.warning}</p> : null}
             {job.error ? <p class="inlineWarning error">{job.error}</p> : null}
             <div class="jobActions">
               {videoUrl ? (
@@ -68,7 +72,7 @@ export function Jobs({ project, jobs, onOpenMedia, onResumeShot }: JobsProps) {
                   onClick={() => onOpenMedia({
                     src: videoUrl,
                     type: "video",
-                    title: job.shotId,
+                    title,
                     openUrl: videoUrl,
                   })}
                 >
@@ -79,7 +83,7 @@ export function Jobs({ project, jobs, onOpenMedia, onResumeShot }: JobsProps) {
                 <button
                   class="textButton"
                   type="button"
-                  onClick={() => onResumeShot(job.shotId)}
+                  onClick={() => onResumeShot(job.shotId!)}
                 >
                   {t("jobs.resume")}
                 </button>

@@ -8,11 +8,12 @@ import { listStylePacks } from "./store/library";
 import { getSkill, listSkills, recordSkillOutcome, recordSkillOutcomesForShot, searchSkills, skillEvidenceFile, skillToMarkdown, skillToSummary, updateSkill } from "./store/skills";
 import type { ChatAttachment, Project, SkillKind } from "./types";
 import { runAgentTurn } from "./agent/loop";
-import { flushRenderWakeQueue, notifyRenderJobTerminal } from "./agent/renderWake";
+import { flushRenderWakeQueue, notifyRenderJobTerminal, notifyStudyJobTerminal } from "./agent/renderWake";
 import { endAgentTurn, isAgentTurnActive, tryBeginAgentTurn } from "./agent/turnLock";
 import type { LlmMessage } from "./providers/llm";
 import { runProcess } from "./util/ffmpeg";
 import { clearJobsForProject, flushLiveVideoIds, listJobs, reconcileStaleJobs, setRenderTerminalHook, startResumeJob, subscribeJobs, subscribeProjectAgentEvents } from "./generate/jobs";
+import { activeStudyJob, clearStudyJobsForProject, listStudyJobs, reconcileStaleStudyJobs, setStudyTerminalHook, subscribeStudyJobs } from "./learn/jobs";
 
 function json(value: unknown, status = 200) {
   return new Response(JSON.stringify(value), { status, headers: { "Content-Type": "application/json; charset=utf-8" } });
@@ -226,6 +227,11 @@ function chatStream(projectId: string, message: string, attachments: ChatAttachm
  * 渲染任务进度流：只推 job 快照，不参与对话。
  * 浏览器关掉不影响服务端渲染（后台任务自己持有 AbortController）。
  */
+function allJobs(projectId: string) {
+  return [...listJobs(projectId), ...listStudyJobs(projectId)]
+    .sort((left, right) => right.startedAt.localeCompare(left.startedAt));
+}
+
 function jobsStream(projectId: string) {
   const encoder = new TextEncoder();
   let cleanup: (() => void) | undefined;
@@ -241,14 +247,16 @@ function jobsStream(projectId: string) {
           cleanup?.();
         }
       };
-      send({ type: "snapshot", jobs: listJobs(projectId) });
+      send({ type: "snapshot", jobs: allJobs(projectId) });
       const unsubscribeJobs = subscribeJobs(projectId, job => send({ type: "job", job }));
+      const unsubscribeStudyJobs = subscribeStudyJobs(projectId, job => send({ type: "job", job }));
       const unsubscribeAgent = subscribeProjectAgentEvents(projectId, event => send({ type: "agent", event }));
       const heartbeat = setInterval(() => send({ type: "ping" }), 15_000);
       cleanup = () => {
         if (closed && !heartbeat) return;
         clearInterval(heartbeat);
         unsubscribeJobs();
+        unsubscribeStudyJobs();
         unsubscribeAgent();
         if (!closed) {
           closed = true;
@@ -274,13 +282,18 @@ function jobsStream(projectId: string) {
   });
 }
 
-const settings = await loadSettings();
+let settings = await loadSettings();
 await ensureDir(dataDir);
 if (!(await exists(settingsPath))) await saveSettings(defaultSettings);
 // 服务重启后内存里的渲染任务全丢，把盘上遗留的 generating 修正为 pending / failed。
 setRenderTerminalHook(job => {
   void notifyRenderJobTerminal(job);
 });
+setStudyTerminalHook(job => {
+  void notifyStudyJobTerminal(job);
+});
+const repairedStudyJobs = await reconcileStaleStudyJobs().catch(() => [] as string[]);
+if (repairedStudyJobs.length) console.log(`[reconcile] 标记中断学习：${repairedStudyJobs.join("、")}`);
 const repairedJobs = await reconcileStaleJobs().catch(() => [] as string[]);
 if (repairedJobs.length) console.log(`[reconcile] 修正遗留渲染状态：${repairedJobs.join("、")}`);
 // 素材栏丢图多半是 assets[] 重复登记或被外部删除；启动时清理并打印可疑条目，方便定位。
@@ -316,8 +329,8 @@ const server = Bun.serve({
           if (!body.settings || typeof body.settings !== "object") throw new Error("settings 必须是对象");
           const current = await loadSettings();
           const next = preserveSecrets(body.settings as typeof settings, current);
-          const saved = await saveSettings(next);
-          return json(maskSettings(saved));
+          settings = await saveSettings(next);
+          return json(maskSettings(settings));
         }
         return json({ error: "Method not allowed" }, 405);
       }
@@ -520,7 +533,7 @@ const server = Bun.serve({
       if (jobsMatch) {
         const projectId = decodeURIComponent(jobsMatch[1]);
         await getProject(projectId);
-        if (request.method === "GET") return json({ jobs: listJobs(projectId) });
+        if (request.method === "GET") return json({ jobs: allJobs(projectId) });
         if (request.method === "POST") {
           const body = (await request.json()) as { shotId?: unknown; action?: unknown };
           const shotId = typeof body.shotId === "string" ? body.shotId.trim() : "";
@@ -565,11 +578,12 @@ const server = Bun.serve({
           if (isAgentTurnActive(projectId)) {
             return json({ error: "该项目正在对话中，请等当前任务结束后再删除" }, 409);
           }
-          const running = listJobs(projectId).some(job => job.status === "running");
+          const running = listJobs(projectId).some(job => job.status === "running") || Boolean(activeStudyJob(projectId));
           if (running) {
-            return json({ error: "该项目有渲染任务进行中，请等结束后再删除" }, 409);
+            return json({ error: "该项目有学习或渲染任务进行中，请等结束后再删除" }, 409);
           }
           clearJobsForProject(projectId);
+          clearStudyJobsForProject(projectId);
           await deleteProject(projectId);
           return json({ ok: true, id: projectId });
         }

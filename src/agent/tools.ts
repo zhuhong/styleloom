@@ -8,12 +8,12 @@ import type { ToolSpec } from "../providers/llm";
 import { copyInto, ensureDir, exists, nowIso, safeJoin, stamp } from "../util/fs";
 import { addAsset, deleteProject, getManifest, projectDir, renameProject } from "../store/projects";
 import { applyStylePack, listStylePacks } from "../store/library";
-import { studyReferenceVideo } from "../learn/study";
+import { activeStudyJob, clearStudyJobsForProject, listStudyJobs, startStudyJob } from "../learn/jobs";
 import { describeImage } from "../learn/describeImage";
 import { resumeShot } from "../generate/shot";
 import { activeJobForShot, clearJobsForProject, listJobs, startRenderJob } from "../generate/jobs";
 import { generateStill } from "../generate/still";
-import { editImageWithModel } from "../providers/image";
+import { editImageWithModel, resolveImageBackend } from "../providers/image";
 import { stitchShots } from "../generate/stitch";
 import { H3_SAFE_MIN_SECONDS, normalizeShotDuration } from "../util/duration";
 import { composeShotPrompt, prepareReferences } from "../generate/prompt";
@@ -175,7 +175,7 @@ export const toolSpecs: ToolSpec[] = [
   },
   {
     name: "study_reference_video",
-    description: "学习参考视频：本地 ffmpeg 切片 → 客观测量（色板/亮度/切点/静音）→ 视觉模型逐镜头拉片 → 归纳风格圣经。耗时数分钟。测量失败不阻断学习。",
+    description: "后台学习参考视频：切片 → 客观测量 → 有限并发逐镜标注 → 风格圣经。立即返回 jobId，进度在右侧任务面板；刷新页面不中断，同源失败重试会复用切片并只补未完成标注。",
     parameters: {
       type: "object",
       properties: {
@@ -380,7 +380,7 @@ export const toolSpecs: ToolSpec[] = [
   },
   {
     name: "generate_still",
-    description: "生成定妆照或场景照。会自动带上「出图技能」（kind=still，或 appliesTo 含 still）：默认按目标检索并注入想要的提示词片段，也可用 skillIds 指定。本地 GPU（直连/SSH）免费，远程图片接口（默认 icompify qwen-image-2.1，可用 model 切到 minimax-h3-image；主模型不可用时自动退到 image.fallbackModel）按张计费；都不可用时回退为参考片关键帧。",
+    description: "生成定妆照或场景照。会自动带上「出图技能」（kind=still，或 appliesTo 含 still）。远程图片接口按张计费，必须先以 confirmed=false 弹确认卡片，用户点击后才传 confirmed=true；本地 GPU 和无后端的参考帧回退免费。远程主模型不可用时可能自动退到 image.fallbackModel。",
     parameters: {
       type: "object",
       properties: {
@@ -391,19 +391,20 @@ export const toolSpecs: ToolSpec[] = [
         model: { type: "string", description: "可选，覆盖出图模型（icompify 可选 qwen-image-2.1 / minimax-h3-image）；不传用 image.model，失败自动退到 image.fallbackModel" },
         ratio: { type: "string", enum: ["1:1", "9:16", "16:9", "4:3", "3:4", "2:3", "3:2", "21:9"], description: "可选，画幅；用户说正方形/横版时一定要传（不传沿用项目 brief 的画幅，参考片是竖屏时就会一直是竖屏）" },
         size: { type: "string", description: "可选，输出尺寸（宽x高 或 1K/2K）；不传用 image.size" },
+        confirmed: { type: "boolean", description: "false = 远程出图只申请确认；true = 用户已点击卡片。免费后端不拦截" },
       },
-      required: ["target", "id"],
+      required: ["target", "id", "confirmed"],
     },
   },
   {
     name: "edit_image",
-    description: "改图：拿项目内已有的一张图片当原图，按修改要求局部修改（换色/换装/加删道具/改姿态），原图保留、结果另存为新的素材。icompify 与本地 GPU 支持；OpenRouter 没有编辑接口会直接报错。按张计费，必须 confirmed=true。确认流程同上：先用 confirmed=false 弹确认卡片，用户点击后系统会发来确认消息，再传 confirmed=true。",
+    description: "改图：拿项目内已有图片局部修改，原图保留、结果另存。远程接口按张计费，必须先 confirmed=false 弹确认卡片，用户点击后再传 confirmed=true；本地 GPU 免费。OpenRouter 没有编辑接口会直接报错。",
     parameters: {
       type: "object",
       properties: {
         path: { type: "string", description: "原图的项目内相对路径（如 assets/stills/character-c1-xxx.png，先用 list_assets 确认）" },
         prompt: { type: "string", description: "修改要求，英文更稳；只描述要改的部分，并显式要求其余保持不变" },
-        confirmed: { type: "boolean", description: "用户已明确同意（会产生费用）" },
+        confirmed: { type: "boolean", description: "false = 远程改图只申请确认；true = 用户已点击卡片。本地后端不拦截" },
         model: { type: "string", description: "可选，覆盖改图模型；不传用 image.editModel（默认 qwen-image-2.1），失败自动退到 image.fallbackModel" },
         size: { type: "string", description: "可选，输出尺寸（宽x高 或 1K/2K）；不传沿用设置" },
         ratio: { type: "string", enum: ["1:1", "9:16", "16:9", "4:3", "3:4", "2:3", "3:2", "21:9"], description: "可选，画幅；不传沿用项目 brief（改图建议与原图一致）" },
@@ -592,29 +593,20 @@ async function study(ctx: ToolContext, args: Args) {
   } else {
     sourcePath = resolveLocalPath(sourceUrl);
   }
-  const result = await studyReferenceVideo({
-    project: ctx.project,
-    settings: ctx.settings,
+  const job = startStudyJob({
+    projectId: ctx.project.id,
     sourcePath,
     focus: optString(args, "focus"),
     maxShots: optNumber(args, "maxShots"),
     force: args.force === true,
-    signal: ctx.signal,
-    onProgress: (percent, label) => ctx.emit({ type: "progress", scope: "study_reference_video", percent, label }),
   });
-  const manifest = result.manifest;
   return {
     ok: true,
-    shots: manifest.shots.length,
-    method: manifest.method,
-    durationSeconds: manifest.duration,
-    averageShotSeconds: Number((manifest.duration / Math.max(1, manifest.shots.length)).toFixed(2)),
-    bible: compactBible(result.bible),
-    markdown: "learning/styleBible.md",
-    source: sourceNote,
-    skills: result.skills,
-    warning: result.warning,
-    skillWarning: result.skillWarning,
+    async: true,
+    jobId: job.id,
+    status: job.status,
+    source: sourceNote ?? { title: job.sourceName },
+    note: "已在后台开始学习，进度见右侧任务面板；刷新页面不会中断。完成或失败后系统会通知你。同源重试会复用失败前已完成的切片与标注，不要轮询。",
   };
 }
 
@@ -847,15 +839,21 @@ async function generateShotTool(ctx: ToolContext, args: Args) {
   if (args.confirmed !== true) {
     // 不是错误：前端据此渲染「提交/取消」确认卡片，用户点击后自动发出确认消息。
     const pendingShot = ctx.project.plan.find(item => item.id === shotId);
-    return {
-      ok: true,
-      requiresConfirmation: true,
+    const confirmationArgs = {
       shotId,
-      title: pendingShot?.title,
       durationSeconds: optNumber(args, "durationSeconds") ?? pendingShot?.durationSeconds,
       promptOverride: optString(args, "promptOverride"),
       experimentalDuration: args.experimentalDuration === true,
       skillIds: args.skillIds === undefined ? pendingShot?.skillIds : stringArray(args, "skillIds"),
+      force: args.force === true,
+    };
+    return {
+      ok: true,
+      requiresConfirmation: true,
+      shotId,
+      title: pendingShot?.title || shotId,
+      summary: "H3 按次计费，提交后开始后台渲染",
+      confirmationArgs,
       // force 必须在确认前就传：已有未完成任务时重提会二次计费，卡片要如实标注。
       force: args.force === true,
       note: "尚未提交、未产生费用。前端会显示确认卡片；用户点击「提交」后会自动发来确认消息，届时用 confirmed=true 调用本工具。",
@@ -897,7 +895,7 @@ async function generateShotTool(ctx: ToolContext, args: Args) {
     jobId: job.id,
     shotId,
     status: job.status,
-    note: "已在后台开始渲染。进度显示在右侧「渲染」面板；本轮对话可以直接结束，也可以继续聊别的事。完成后用 list_assets 查看，失败或超时用 resume_shot 接回。",
+    note: "已在后台开始渲染。进度显示在右侧「任务」面板；本轮对话可以直接结束，也可以继续聊别的事。完成后用 list_assets 查看，失败或超时用 resume_shot 接回。",
   };
 }
 
@@ -929,16 +927,40 @@ async function stitchShotsTool(ctx: ToolContext, args: Args) {
 async function generateStillTool(ctx: ToolContext, args: Args) {
   const target = reqString(args, "target");
   if (target !== "character" && target !== "location") throw new Error("target 只能是 character 或 location");
+  const id = reqString(args, "id");
+  const sheets = target === "character" ? ctx.project.styleBible?.characters : ctx.project.styleBible?.locations;
+  const sheet = sheets?.find(item => item.id === id);
+  if (!sheet) return { ok: false, error: `${target === "character" ? "角色" : "场景"}不存在：${id}` };
+  const confirmationArgs = {
+    target,
+    id,
+    prompt: optString(args, "prompt"),
+    skillIds: Array.isArray(args.skillIds) ? stringArray(args, "skillIds") : undefined,
+    model: optString(args, "model"),
+    ratio: optString(args, "ratio"),
+    size: optString(args, "size"),
+  };
+  // 后端探测不会生成图片。只有确定会走远程模型时才弹计费确认；参考帧回退保持免费。
+  const backend = await resolveImageBackend({ signal: ctx.signal });
+  if (backend && backend !== "local" && args.confirmed !== true) {
+    return {
+      ok: true,
+      requiresConfirmation: true,
+      title: `${target === "character" ? "角色定妆照" : "场景照"} · ${sheet.name}`,
+      summary: `远程图片模型 ${confirmationArgs.model || ctx.settings.image.model} 按张计费`,
+      confirmationArgs,
+    };
+  }
   const result = await generateStill({
     project: ctx.project,
     settings: ctx.settings,
     target,
-    id: reqString(args, "id"),
-    promptOverride: optString(args, "prompt"),
-    skillIds: Array.isArray(args.skillIds) ? args.skillIds.map(value => String(value)).filter(Boolean) : undefined,
-    model: optString(args, "model"),
-    ratio: optString(args, "ratio"),
-    size: optString(args, "size"),
+    id,
+    promptOverride: confirmationArgs.prompt,
+    skillIds: confirmationArgs.skillIds,
+    model: confirmationArgs.model,
+    ratio: confirmationArgs.ratio,
+    size: confirmationArgs.size,
     signal: ctx.signal,
     onProgress: (percent, label) => ctx.emit({ type: "progress", scope: "generate_still", percent, label }),
   });
@@ -946,20 +968,37 @@ async function generateStillTool(ctx: ToolContext, args: Args) {
 }
 
 async function editImageTool(ctx: ToolContext, args: Args) {
-  if (args.confirmed !== true) {
-    throw new Error("改图会真实计费，必须先向用户展示要改的图和修改要求，得到明确同意后传 confirmed=true");
-  }
   const relative = reqString(args, "path");
   const prompt = reqString(args, "prompt");
   const root = projectDir(ctx.project.id);
   const source = safeJoin(root, relative);
   if (!(await exists(source))) throw new Error(`原图不存在：${relative}（先用 list_assets 确认路径）`);
-  const result = await editImageWithModel({
-    source,
+  const confirmationArgs = {
+    path: relative,
     prompt,
     model: optString(args, "model"),
     size: optString(args, "size"),
-    ratio: optString(args, "ratio") || ctx.project.brief.aspectRatio || "1:1",
+    ratio: optString(args, "ratio"),
+    label: optString(args, "label"),
+  };
+  const backend = await resolveImageBackend({ signal: ctx.signal });
+  if (!backend) throw new Error("没有可用的图片后端：既没配本地出图，也没配远程图片模型");
+  if (backend === "openrouter") throw new Error("OpenRouter 没有编辑接口：改图请用 icompify 或本地 GPU 后端");
+  if (backend !== "local" && args.confirmed !== true) {
+    return {
+      ok: true,
+      requiresConfirmation: true,
+      title: `修改图片 · ${relative.split("/").pop() || relative}`,
+      summary: `远程图片模型 ${confirmationArgs.model || ctx.settings.image.editModel || ctx.settings.image.model} 按张计费`,
+      confirmationArgs,
+    };
+  }
+  const result = await editImageWithModel({
+    source,
+    prompt,
+    model: confirmationArgs.model,
+    size: confirmationArgs.size,
+    ratio: confirmationArgs.ratio || ctx.project.brief.aspectRatio || "1:1",
     signal: ctx.signal,
     onProgress: (percent, label) => ctx.emit({ type: "progress", scope: "edit_image", percent, label }),
   });
@@ -1036,15 +1075,29 @@ async function listAssets(ctx: ToolContext) {
   const projectId = ctx.project.id;
   // 把项目内相对路径补成浏览器可用的 /files 绝对 URL，模型直接 `![](url)` 就能内联展示。
   const url = (path?: string | null) => (path ? `/files/${encodeURIComponent(projectId)}/${path.split("/").map(encodeURIComponent).join("/")}` : "");
-  const jobs = listJobs(projectId).map(job => ({
-    id: job.id,
-    shotId: job.shotId,
-    status: job.status,
-    percent: job.percent,
-    label: job.label,
-    videoId: job.videoId,
-    error: job.error,
-  }));
+  const jobs = [
+    ...listJobs(projectId).map(job => ({
+      id: job.id,
+      kind: job.kind,
+      shotId: job.shotId,
+      status: job.status,
+      percent: job.percent,
+      label: job.label,
+      videoId: job.videoId,
+      error: job.error,
+    })),
+    ...listStudyJobs(projectId).map(job => ({
+      id: job.id,
+      kind: job.kind,
+      status: job.status,
+      percent: job.percent,
+      label: job.label,
+      sourceName: job.sourceName,
+      shotCount: job.shotCount,
+      warning: job.warning,
+      error: job.error,
+    })),
+  ];
   return {
     ok: true,
     stage: ctx.project.stage,
@@ -1120,12 +1173,13 @@ async function deleteProjectTool(ctx: ToolContext, args: Args) {
       error: "删除不可恢复。请先向用户说明会删掉本地素材与对话，取得明确同意后，再以 confirmed=true 调用。",
     };
   }
-  if (listJobs(ctx.project.id).some(job => job.status === "running")) {
-    return { ok: false, error: "该项目有渲染任务进行中，请等结束后再删除，或先在右侧渲染面板确认任务状态。" };
+  if (listJobs(ctx.project.id).some(job => job.status === "running") || activeStudyJob(ctx.project.id)) {
+    return { ok: false, error: "该项目有学习或渲染任务进行中，请等结束后再删除。" };
   }
   const id = ctx.project.id;
   const title = ctx.project.title;
   clearJobsForProject(id);
+  clearStudyJobsForProject(id);
   await deleteProject(id);
   ctx.meta.deleted = true;
   ctx.emit({ type: "project_deleted", id });

@@ -101,48 +101,80 @@ Return exactly this JSON shape:
 Do not add fields. Never output analysis.${focus ? `\nThe user's analysis focus: ${focus}. Address the parts that are visible; do not add fields.` : ""}`;
 }
 
-/** 逐镜头 VLM 标注；每完成一个镜头就落盘，支持中断后续跑。 */
-export async function annotateShots(options: AnnotateOptions): Promise<SliceManifest> {
+export type AnnotationFailure = { shotId: string; error: string };
+export type AnnotateResult = { manifest: SliceManifest; failures: AnnotationFailure[] };
+
+/**
+ * 逐镜头 VLM 标注；有限并发，每完成一个镜头就串行落盘。
+ * 单镜失败只记录下来，不阻断其它镜头；同源续跑会只补这些未标注镜头。
+ */
+export async function annotateShots(options: AnnotateOptions): Promise<AnnotateResult> {
   const { project, manifest, settings, signal, onProgress, force } = options;
   if (!settings.llm.visionModel.trim()) throw new Error("尚未配置视觉模型（visionModel），无法做逐镜头分析");
   const root = projectDir(project.id);
   const pending = manifest.shots.filter(shot => force || !shot.annotation);
   if (!pending.length) {
     onProgress(100, "所有镜头都已有分析结果");
-    return manifest;
+    return { manifest, failures: [] };
   }
 
-  for (let index = 0; index < pending.length; index++) {
-    signal.throwIfAborted();
-    const shot = pending[index];
-    const percent = (index / pending.length) * 100;
-    onProgress(percent, `分析镜头 ${shot.id}（${index + 1}/${pending.length}）`);
-    const images = (shot.samples.length ? shot.samples : [shot.keyframe]).map(path => safeJoin(root, path));
-    let lastError: unknown;
-    for (let attempt = 0; attempt < 2; attempt++) {
-      try {
-        const { data } = await chatJson<Record<string, unknown>>({
-          system: systemPrompt,
-          prompt: shotPrompt(manifest, manifest.shots.indexOf(shot), options.focus),
-          images,
-          model: "vision",
-          signal,
-          timeoutMs: 240_000,
-        });
-        shot.annotation = readAnnotation(JSON.stringify(data));
-        await saveManifest(project, manifest);
-        lastError = undefined;
-        break;
-      } catch (error) {
-        lastError = error;
-        signal.throwIfAborted();
+  const concurrency = Math.min(pending.length, Math.max(1, settings.learning.annotationConcurrency ?? 3));
+  const failures: AnnotationFailure[] = [];
+  let cursor = 0;
+  let completed = 0;
+  // 多 worker 共享 manifest，但写盘必须串行；否则后完成的旧 JSON 快照可能覆盖新标注。
+  let writeChain: Promise<void> = Promise.resolve();
+  const persist = () => {
+    const operation = writeChain.then(() => saveManifest(project, manifest));
+    writeChain = operation.catch(() => undefined);
+    return operation;
+  };
+
+  const worker = async () => {
+    while (true) {
+      signal.throwIfAborted();
+      const index = cursor++;
+      if (index >= pending.length) return;
+      const shot = pending[index];
+      onProgress((completed / pending.length) * 100, `分析镜头 ${shot.id}（已完成 ${completed}/${pending.length}，并发 ${concurrency}）`);
+      const images = (shot.samples.length ? shot.samples : [shot.keyframe]).map(path => safeJoin(root, path));
+      let lastError: unknown;
+      for (let attempt = 0; attempt < 2; attempt++) {
+        try {
+          const { data } = await chatJson<Record<string, unknown>>({
+            system: systemPrompt,
+            prompt: shotPrompt(manifest, manifest.shots.indexOf(shot), options.focus),
+            images,
+            model: "vision",
+            signal,
+            timeoutMs: 240_000,
+          });
+          shot.annotation = readAnnotation(JSON.stringify(data));
+          lastError = undefined;
+          break;
+        } catch (error) {
+          lastError = error;
+          signal.throwIfAborted();
+        }
       }
+      if (lastError) {
+        const message = lastError instanceof Error ? lastError.message : String(lastError);
+        failures.push({ shotId: shot.id, error: message });
+        completed += 1;
+        onProgress((completed / pending.length) * 100, `镜头 ${shot.id} 分析失败，继续其它镜头（${completed}/${pending.length}）`);
+        continue;
+      }
+      await persist();
+      completed += 1;
+      onProgress((completed / pending.length) * 100, `已完成 ${completed}/${pending.length} 个镜头`);
     }
-    if (lastError) {
-      const message = lastError instanceof Error ? lastError.message : String(lastError);
-      throw new Error(`镜头 ${shot.id} 分析失败：${message}`);
-    }
-  }
-  onProgress(100, `已完成 ${pending.length} 个镜头的分析`);
-  return manifest;
+  };
+
+  // 等所有 worker 收尾，避免 Promise.all 提前 reject 后仍有模型请求在后台写清单。
+  const results = await Promise.allSettled(Array.from({ length: concurrency }, () => worker()));
+  const fatal = results.find((result): result is PromiseRejectedResult => result.status === "rejected");
+  if (fatal) throw fatal.reason;
+  await writeChain;
+  onProgress(100, failures.length ? `标注完成，${failures.length} 个镜头失败` : `已完成 ${pending.length} 个镜头的分析`);
+  return { manifest, failures: failures.sort((left, right) => left.shotId.localeCompare(right.shotId)) };
 }

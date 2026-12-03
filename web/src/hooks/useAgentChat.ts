@@ -4,6 +4,8 @@ import type {
   ChatAttachment,
   ChatItem,
   ChatMessage,
+  ConfirmationAction,
+  ConfirmationChatItem,
   Project,
   ProjectSummary,
   ToolCardState,
@@ -133,17 +135,18 @@ export function useAgentChat({
       return;
     }
     if (event.type === "confirmation") {
-      const shotId = String(event.shotId ?? "");
-      if (!shotId) return;
-      const id = String(event.id ?? `confirm-${shotId}`);
+      const action = String(event.action ?? "") as ConfirmationAction;
+      if (!(["generate_shot", "generate_still", "edit_image"] as string[]).includes(action)) return;
+      if (!event.args || typeof event.args !== "object" || Array.isArray(event.args)) return;
+      const id = String(event.id ?? `confirm-${action}-${crypto.randomUUID()}`);
       setChatItems(items => items.some(item => item.kind === "confirm" && item.id === id)
         ? items
         : [...items, {
           kind: "confirm",
           id,
-          shotId,
-          title: String(event.title ?? shotId),
-          durationSeconds: typeof event.durationSeconds === "number" ? event.durationSeconds : undefined,
+          action,
+          args: event.args as Record<string, unknown>,
+          title: String(event.title ?? action),
           force: event.force === true,
           status: "pending",
         }]);
@@ -197,8 +200,8 @@ export function useAgentChat({
           },
         };
       }));
-      // generate_shot / resume_shot 入队后立刻拉渲染队列，不等本轮对话结束。
-      if (event.ok && (toolName === "generate_shot" || toolName === "resume_shot")) {
+      // 后台工具入队后立刻拉任务队列，不等本轮对话结束。
+      if (event.ok && ["study_reference_video", "generate_shot", "resume_shot"].includes(toolName)) {
         const projectId = getProject()?.id;
         if (projectId) resyncJobs(projectId);
       }
@@ -296,26 +299,25 @@ export function useAgentChat({
     return true;
   }, []);
 
-  const handleConfirmSubmit = useCallback((item: { id: string; shotId: string; title: string; durationSeconds?: number; force?: boolean }) => {
+  const handleConfirmSubmit = useCallback((item: ConfirmationChatItem) => {
     if (!tryStartConfirmSubmit()) return;
     setChatItems(items => items.map(entry => (
       entry.kind === "confirm" && entry.id === item.id ? { ...entry, status: "submitted" } : entry
     )));
-    const duration = item.durationSeconds ? `，durationSeconds=${item.durationSeconds}` : "";
-    const force = item.force ? "，force=true（用户已同意丢弃旧任务、二次计费）" : "";
+    const args = JSON.stringify(item.args);
     void sendMessage(
-      `[确认卡片] 用户已点击「提交」：shotId=${item.shotId}${duration}${force}。请立刻用 generate_shot(confirmed=true) 提交，不要重新问确认。`,
+      `[确认卡片] 用户已点击「提交」：action=${item.action}，arguments=${args}。请立刻用 ${item.action} 按 arguments 原样调用，并补 confirmed=true，不要重新问确认${item.force ? "；用户已同意丢弃旧任务并二次计费" : ""}。`,
       [],
     ).finally(() => {
       confirmSubmitRef.current = false;
     });
   }, [sendMessage, tryStartConfirmSubmit]);
 
-  const handleConfirmDecline = useCallback((item: { id: string; shotId: string }) => {
+  const handleConfirmDecline = useCallback((item: ConfirmationChatItem) => {
     setChatItems(items => items.map(entry => (
       entry.kind === "confirm" && entry.id === item.id ? { ...entry, status: "declined" } : entry
     )));
-    pushBubble("assistant", t("chat.confirmDeclined", { shot: item.shotId }), [], true);
+    pushBubble("assistant", t("chat.confirmDeclined", { title: item.title }), [], true);
   }, [pushBubble]);
 
   return {

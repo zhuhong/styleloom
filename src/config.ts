@@ -80,6 +80,8 @@ export type Settings = {
     minShotSeconds: number;
     maxShots: number;
     sampleCount: number;
+    /** 逐镜视觉标注并发数，避免串行过慢或打满供应商 QPS。 */
+    annotationConcurrency: number;
     keepClips: boolean;
   };
 };
@@ -152,7 +154,7 @@ export const defaultSettings: Settings = {
     timeoutMs: 300_000,
   },
   ffmpeg: { ffmpegPath: "ffmpeg", ffprobePath: "ffprobe" },
-  learning: { sceneThreshold: 0.32, minShotSeconds: 0.6, maxShots: 40, sampleCount: 3, keepClips: true },
+  learning: { sceneThreshold: 0.32, minShotSeconds: 0.6, maxShots: 40, sampleCount: 3, annotationConcurrency: 3, keepClips: true },
 };
 
 function mergeSection<T extends object>(base: T, patch: unknown): T {
@@ -208,6 +210,7 @@ export function normalizeSettings(input: unknown): Settings {
   settings.learning.sceneThreshold = Number(settings.learning.sceneThreshold) || defaultSettings.learning.sceneThreshold;
   settings.learning.maxShots = Math.min(200, Math.max(1, Number(settings.learning.maxShots) || defaultSettings.learning.maxShots));
   settings.learning.sampleCount = Math.min(3, Math.max(1, Number(settings.learning.sampleCount) || defaultSettings.learning.sampleCount));
+  settings.learning.annotationConcurrency = Math.min(8, Math.max(1, Math.floor(Number(settings.learning.annotationConcurrency) || defaultSettings.learning.annotationConcurrency)));
   settings.xhs.timeoutMs = Math.max(30_000, Number(settings.xhs.timeoutMs) || defaultSettings.xhs.timeoutMs);
   return settings;
 }

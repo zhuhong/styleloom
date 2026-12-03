@@ -9,6 +9,7 @@ export type RenderJobStatus = "running" | "done" | "failed" | "pending";
 export type RenderJob = {
   id: string;
   projectId: string;
+  kind: "render";
   shotId: string;
   status: RenderJobStatus;
   percent: number;
@@ -251,6 +252,7 @@ function register(projectId: string, shotId: string, label: string): RenderJob {
   const job: RenderJob = {
     id: `job_${crypto.randomUUID().slice(0, 8)}`,
     projectId,
+    kind: "render",
     shotId,
     status: "running",
     percent: 0,
@@ -467,6 +469,7 @@ export async function reconcileStaleJobs() {
       const job: RenderJob = {
         id: `job_${crypto.randomUUID().slice(0, 8)}`,
         projectId: summary.id,
+        kind: "render",
         shotId: shot.id,
         status: resumable ? "pending" : "failed",
         percent: 0,

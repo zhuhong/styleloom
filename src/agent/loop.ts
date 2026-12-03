@@ -33,19 +33,26 @@ function sanitizeMessages(messages: LlmMessage[]) {
   return output;
 }
 
-/** 工具返回「需要用户确认」时，转成前端可渲染的确认事件；目前只有 generate_shot 走这条路。 */
+/** 工具返回「需要用户确认」时，转成前端可渲染的确认事件。 */
 export function confirmationRequest(name: string, payload: unknown): AgentEvent | undefined {
-  if (name !== "generate_shot") return undefined;
+  if (name !== "generate_shot" && name !== "generate_still" && name !== "edit_image") return undefined;
   if (!payload || typeof payload !== "object") return undefined;
-  const data = payload as { requiresConfirmation?: unknown; shotId?: unknown; title?: unknown; durationSeconds?: unknown; force?: unknown };
-  if (data.requiresConfirmation !== true || typeof data.shotId !== "string") return undefined;
+  const data = payload as {
+    requiresConfirmation?: unknown;
+    confirmationArgs?: unknown;
+    title?: unknown;
+    summary?: unknown;
+    force?: unknown;
+  };
+  if (data.requiresConfirmation !== true || !data.confirmationArgs || typeof data.confirmationArgs !== "object" || Array.isArray(data.confirmationArgs)) return undefined;
+  if (typeof data.title !== "string" || typeof data.summary !== "string") return undefined;
   return {
     type: "confirmation",
-    id: `confirm-${data.shotId}`,
-    action: "submit_shot",
-    shotId: data.shotId,
-    title: typeof data.title === "string" ? data.title : data.shotId,
-    durationSeconds: typeof data.durationSeconds === "number" ? data.durationSeconds : undefined,
+    id: `confirm-${name}-${crypto.randomUUID()}`,
+    action: name,
+    args: data.confirmationArgs as Record<string, unknown>,
+    title: data.title,
+    summary: data.summary,
     force: data.force === true,
   };
 }

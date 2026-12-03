@@ -159,9 +159,8 @@ export function computeConfidence(skill: Pick<Skill, "evidence" | "outcomes" | "
   const projects = uniqueProjectEvidenceCount(skill);
   const evidenceBonus = Math.min(0.25, 0.07 * Math.max(0, projects - 1));
   const outcomeScore = total ? ((good + mixed * 0.5) / total) * 0.4 : 0;
-  // ACT: 使用次数只微调排序，不把「爱用但未验证」抬成高置信。
-  const usageBonus = Math.min(0.08, skill.stats.used * 0.01);
-  return clamp(0.32 + evidenceBonus + outcomeScore + usageBonus);
+  // 使用次数只在 searchSkills 里微调排序，不能把「爱用但未验证」抬成高置信。
+  return clamp(0.32 + evidenceBonus + outcomeScore);
 }
 
 export function refreshSkillState(skill: Skill) {
@@ -414,7 +413,18 @@ export async function recordSkillOutcome(input: {
     notes: cleanText(input.notes, 600) || undefined,
     at: nowIso(),
   };
-  skill.outcomes = [...skill.outcomes, outcome].slice(-30);
+  // 同一项目、同一镜头对同一技能的再次评价是「修改反馈」，不是新增独立证据。
+  // 没有 shotId 时按项目只保留最新一条，避免在技能面板反复点击刷高置信度。
+  const previousIndex = skill.outcomes.findLastIndex(item => (
+    item.projectId === input.projectId && (item.shotId ?? "") === (input.shotId ?? "")
+  ));
+  if (previousIndex >= 0) {
+    const previous = skill.outcomes[previousIndex];
+    skill.stats[previous.rating] = Math.max(0, skill.stats[previous.rating] - 1);
+    skill.outcomes[previousIndex] = outcome;
+  } else {
+    skill.outcomes = [...skill.outcomes, outcome].slice(-30);
+  }
   skill.stats[input.rating] += 1;
   refreshSkillState(skill);
   await writeSkill(skill);
