@@ -1,4 +1,4 @@
-import { writeFile } from "node:fs/promises";
+import { rm, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { dirname, extname, isAbsolute, join, resolve } from "node:path";
 import { dataDir } from "../config";
@@ -508,6 +508,19 @@ export const toolSpecs: ToolSpec[] = [
         title: { type: "string", description: "新的项目标题" },
       },
       required: ["title"],
+    },
+  },
+  {
+    name: "delete_assets",
+    description: "删除当前项目的素材文件（如视频成片、定妆照、参考帧、参考视频），不可恢复。按 kind 批量删除或按 paths 精确删除（二选一）；会同步清理分镜里指向被删文件的 video/firstFrame/referenceImages 等引用。有进行中渲染任务的镜头视频会被拒绝。必须先向用户说明后果并列出要删的路径，取得明确同意后再传 confirmed=true。",
+    parameters: {
+      type: "object",
+      properties: {
+        kind: { type: "string", enum: ["still", "video", "frame", "clip", "audio", "source", "upload"], description: "按类别批量删除；与 paths 二选一" },
+        paths: { type: "array", items: { type: "string" }, description: "项目相对路径列表（assets/...），与 kind 二选一" },
+        confirmed: { type: "boolean", description: "用户已明确同意删除这些素材" },
+      },
+      required: ["confirmed"],
     },
   },
   {
@@ -1166,6 +1179,117 @@ async function renameProjectTool(ctx: ToolContext, args: Args) {
   };
 }
 
+async function deleteAssetsTool(ctx: ToolContext, args: Args) {
+  if (args.confirmed !== true) {
+    return {
+      ok: false,
+      error: "删除不可恢复。请先向用户说明会删掉哪些素材，取得明确同意后，再以 confirmed=true 调用。",
+    };
+  }
+  const kind = optString(args, "kind");
+  const paths = stringArray(args, "paths");
+  if (!kind && !paths.length) {
+    return { ok: false, error: "请用 kind 按类别批量删除，或用 paths 指定路径。可先用 list_assets 拿到确切路径。" };
+  }
+  if (kind && paths.length) {
+    return { ok: false, error: "kind 与 paths 只能二选一，不要同时传。" };
+  }
+
+  // 目标路径集合（去重）
+  const targets = kind
+    ? [...new Set(ctx.project.assets.filter(asset => asset.kind === kind).map(asset => asset.path))]
+    : [...new Set(paths)];
+  if (!targets.length) {
+    return { ok: true, deleted: [], note: kind ? `项目里没有 kind=${kind} 的素材。` : "没有指定任何路径。" };
+  }
+
+  // 只允许 assets/ 下的素材文件，防止误删 learning/ 等项目数据
+  const invalid = targets.filter(path => !path.startsWith("assets/"));
+  if (invalid.length) {
+    return { ok: false, error: `只允许删除 assets/ 下的素材文件，以下路径被拒绝：${invalid.join("、")}` };
+  }
+
+  // 有进行中渲染任务的镜头，其成片先不删，避免后台任务写文件时撞车
+  const busy: string[] = [];
+  for (const job of listJobs(ctx.project.id)) {
+    if (job.status !== "running" && job.status !== "pending") continue;
+    if (!job.shotId) continue;
+    const shot = ctx.project.plan.find(item => item.id === job.shotId);
+    if (shot?.video && targets.includes(shot.video)) busy.push(`${shot.id}（${job.status}）`);
+  }
+  if (busy.length) {
+    return { ok: false, error: `以下镜头仍有进行中/待恢复的渲染任务，请先等结束或用 resume_shot 处理后再删：${busy.join("、")}` };
+  }
+
+  const root = projectDir(ctx.project.id);
+  const deleted: string[] = [];
+  const missing: string[] = [];
+  for (const path of targets) {
+    const absolute = safeJoin(root, path);
+    if (await exists(absolute)) {
+      await rm(absolute, { force: true });
+      deleted.push(path);
+    } else {
+      missing.push(path);
+    }
+  }
+
+  const removedSet = new Set(deleted);
+  const beforeAssets = ctx.project.assets.length;
+  ctx.project.assets = ctx.project.assets.filter(asset => !removedSet.has(asset.path));
+
+  // 同步清理分镜里指向被删文件的引用
+  const resetShots: string[] = [];
+  const clearedReferences: { shotId: string; field: string; path: string }[] = [];
+  for (const shot of ctx.project.plan) {
+    if (shot.video && removedSet.has(shot.video)) {
+      shot.video = undefined;
+      shot.videoId = undefined;
+      shot.videoCreatedAt = undefined;
+      shot.status = "planned";
+      shot.error = undefined;
+      resetShots.push(shot.id);
+    }
+    if (shot.firstFrame && removedSet.has(shot.firstFrame)) {
+      clearedReferences.push({ shotId: shot.id, field: "firstFrame", path: shot.firstFrame });
+      shot.firstFrame = undefined;
+    }
+    if (shot.lastFrame && removedSet.has(shot.lastFrame)) {
+      clearedReferences.push({ shotId: shot.id, field: "lastFrame", path: shot.lastFrame });
+      shot.lastFrame = undefined;
+    }
+    if (shot.referenceImages?.length) {
+      const kept = shot.referenceImages.filter(item => {
+        if (!removedSet.has(item.path)) return true;
+        clearedReferences.push({ shotId: shot.id, field: "referenceImages", path: item.path });
+        return false;
+      });
+      if (kept.length !== shot.referenceImages.length) shot.referenceImages = kept;
+    }
+    if (shot.referenceVideos?.length) {
+      const kept = shot.referenceVideos.filter(item => {
+        if (!removedSet.has(item.path)) return true;
+        clearedReferences.push({ shotId: shot.id, field: "referenceVideos", path: item.path });
+        return false;
+      });
+      if (kept.length !== shot.referenceVideos.length) shot.referenceVideos = kept;
+    }
+  }
+
+  await ctx.save();
+  return {
+    ok: true,
+    kind: kind ?? undefined,
+    requested: targets.length,
+    deleted,
+    missing,
+    resetShots,
+    clearedReferences,
+    remainingAssets: ctx.project.assets.length,
+    note: `已删除 ${deleted.length} 个文件，assets 从 ${beforeAssets} 减到 ${ctx.project.assets.length}。${resetShots.length ? `分镜 ${resetShots.join("、")} 已重置为 planned，可重新生成。` : ""}`,
+  };
+}
+
 async function deleteProjectTool(ctx: ToolContext, args: Args) {
   if (args.confirmed !== true) {
     return {
@@ -1301,6 +1425,7 @@ const handlers: Record<string, (ctx: ToolContext, args: Args) => Promise<unknown
   apply_style_pack: applyPack,
   set_stage: setStage,
   rename_project: renameProjectTool,
+  delete_assets: deleteAssetsTool,
   delete_project: deleteProjectTool,
 };
 

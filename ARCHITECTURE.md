@@ -324,6 +324,7 @@ Agent 调对应工具（confirmed:false）
 | `stitch_shots` | 统一转码后拼接分镜（硬切/叠化），输出成片 | 无（本地 ffmpeg） |
 | `edit_image` | 局部改图并另存（远程需先确认卡片，本地直接执行） | 远程按张计费（本地 GPU 免费） |
 | `list_assets` | 查看状态；返回可直接内联的 `media[].markdown` / `assets[].url` | 无 |
+| `delete_assets` | 批量或按路径删除素材文件，同步清理分镜里的 video/firstFrame/referenceImages 引用（需 `confirmed=true`） | 无 |
 | `list_style_packs` | 查看风格包 | 无 |
 | `apply_style_pack` | 套用风格包并复制引用素材 | 无 |
 | `set_stage` | 更新阶段 | 无 |
