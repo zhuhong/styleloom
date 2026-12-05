@@ -54,7 +54,7 @@ export function Jobs({ project, jobs, onOpenMedia, onResumeShot }: JobsProps) {
             <div class="jobHead">
               <b>{title}</b>
               <span class={`state ${status}`}>{isStudy && status === "running" ? t("jobs.status.studying") : jobStatusLabel(status)}</span>
-              <span class="jobElapsed">{formatElapsed(job.startedAt)}</span>
+              <span class="jobElapsed">{formatElapsed(job.startedAt, job.finishedAt)}</span>
             </div>
             <div class="progress">
               <i style={{ width: `${percent}%` }} />

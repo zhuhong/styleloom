@@ -14,6 +14,8 @@ export type StudyJob = {
   label: string;
   startedAt: string;
   updatedAt: string;
+  /** 离开 running 的时刻，用于冻结面板上的「耗时」；running 时不填。 */
+  finishedAt?: string;
   /** 用于同源续跑与重复提交判断；不是项目内素材路径。 */
   sourcePath: string;
   sourceName: string;
@@ -73,7 +75,11 @@ function broadcast(job: StudyJob) {
 
 function patch(job: StudyJob, changes: Partial<StudyJob>) {
   const previous = job.status;
-  Object.assign(job, changes, { updatedAt: now() });
+  const updatedAt = now();
+  Object.assign(job, changes, { updatedAt });
+  if (job.status === "running") job.finishedAt = undefined;
+  else if (previous === "running") job.finishedAt = updatedAt;
+  job.finishedAt ??= updatedAt;
   broadcast(job);
   if (previous === "running" && job.status !== "running") {
     try {
@@ -198,6 +204,7 @@ export async function reconcileStaleStudyJobs() {
         label: "服务重启，学习中断",
         startedAt: project.learning.updatedAt,
         updatedAt: project.learning.updatedAt,
+        finishedAt: project.learning.updatedAt,
         sourcePath: project.learning.source ?? "",
         sourceName: basename(project.learning.source ?? "参考片"),
         shotCount: project.learning.shotCount,

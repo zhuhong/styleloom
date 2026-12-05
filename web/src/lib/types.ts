@@ -190,6 +190,8 @@ export type RenderJob = {
   percent?: number;
   label?: string;
   startedAt?: string;
+  /** 离开 running 的时刻；终态用它冻结耗时。 */
+  finishedAt?: string;
   sourceName?: string;
   shotCount?: number;
   warning?: string;

@@ -59,10 +59,16 @@ export function formatFileSize(bytes: unknown) {
   return `${(size / 1024 / 1024).toFixed(1)}MB`;
 }
 
-export function formatElapsed(iso: string | undefined) {
-  const started = Date.parse(iso || "");
+/**
+ * 任务耗时。running/pending 传不到 finished，显示距开始多久；
+ * 终态（done/failed）必须传入 finished，冻结成真实耗时，不再随墙钟增长。
+ */
+export function formatElapsed(start: string | undefined, finished?: string | undefined) {
+  const started = Date.parse(start || "");
   if (!Number.isFinite(started)) return "";
-  const seconds = Math.max(0, Math.round((Date.now() - started) / 1000));
+  const ended = Date.parse(finished || "");
+  const end = Number.isFinite(ended) ? ended : Date.now();
+  const seconds = Math.max(0, Math.round((end - started) / 1000));
   if (seconds < 60) return `${seconds}s`;
   const minutes = Math.floor(seconds / 60);
   if (minutes < 60) return `${minutes}m${String(seconds % 60).padStart(2, "0")}s`;

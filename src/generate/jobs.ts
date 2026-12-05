@@ -16,6 +16,8 @@ export type RenderJob = {
   label: string;
   startedAt: string;
   updatedAt: string;
+  /** 离开 running 的时刻，用于冻结面板上的「耗时」；running 时不填。 */
+  finishedAt?: string;
   videoId?: string;
   video?: string;
   error?: string;
@@ -212,7 +214,13 @@ export function activeJobForShot(projectId: string, shotId: string): RenderJob |
 
 function patch(job: RenderJob, changes: Partial<RenderJob>) {
   const previous = job.status;
-  Object.assign(job, changes, { updatedAt: now() });
+  const updatedAt = now();
+  Object.assign(job, changes, { updatedAt });
+  // running 显示「距开始多久」，离开 running 后必须冻结，否则已完成任务会随墙钟一直涨。
+  // pending → running（resume）要清掉旧的 finishedAt，重新计时。
+  if (job.status === "running") job.finishedAt = undefined;
+  else if (previous === "running") job.finishedAt = updatedAt;
+  job.finishedAt ??= updatedAt;
   broadcast(job);
   const becameTerminal = previous !== job.status
     && (job.status === "done" || job.status === "failed" || job.status === "pending");
@@ -476,6 +484,7 @@ export async function reconcileStaleJobs() {
         label: resumable ? "已提交，等待恢复" : "服务重启，渲染中断",
         startedAt: shot.videoCreatedAt || shot.updatedAt || now(),
         updatedAt: shot.updatedAt || now(),
+        finishedAt: shot.updatedAt || now(),
         videoId: shot.videoId,
         error: shot.error,
       };
